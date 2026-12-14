@@ -1001,7 +1001,6 @@ uniform float pitch;
 uniform vec2 ownerUV;
 void main(){
   vec2 p=(v-0.5)*2.0;
-  p.y=-p.y;
   float r2=dot(p,p);
   if(r2>=1.0)discard;
   float z=sqrt(max(0.0,1.0-r2));
@@ -1086,21 +1085,25 @@ void main(){
     drag = null,
     hovered = false;
   let autoSpin = 0,
+    swayBlend = 1,
     lastFrame = 0,
-    lastGesture = 0;
+    lastGesture = 0,
+    lastDragMoved = 0;
   let returnHome = null;
   const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+  const currentSway = () => (!natural ? Math.sin(autoSpin * 6.283185307) * 0.011 * swayBlend : 0);
   // Smoothly recenter to the owner's latest location; never use device location
   // or request visitor geolocation for this author-specific personal site.
   const resetOrientation = () => {
     const now = performance.now();
     returnHome = {
       started: now,
-      fromYaw: yaw + (hovered ? 0 : Math.sin(autoSpin * 6.283185307) * 0.011 * 6.283185307),
+      fromYaw: yaw + currentSway() * 6.283185307,
       fromPitch: pitch,
     };
     yaw = 0;
     autoSpin = 0;
+    swayBlend = 0;
     velocityX = 0;
     velocityY = 0;
     lastGesture = now;
@@ -1114,54 +1117,120 @@ void main(){
     lastGesture = performance.now();
     schedule();
   });
+  const getControlRotation = () => {
+    const transform = window.getComputedStyle(control).transform;
+    if (!transform || transform === "none") return { cos: 1, sin: 0 };
+    const match = transform.match(/^matrix\(([^)]+)\)$/);
+    if (!match) return { cos: 1, sin: 0 };
+    const [a, b] = match[1].split(",").map(Number);
+    const len = Math.hypot(a, b);
+    return len > 0 ? { cos: a / len, sin: b / len } : { cos: 1, sin: 0 };
+  };
   control.addEventListener("pointerdown", (event) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     if (!ready || lost) return;
     event.preventDefault();
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, t: performance.now() };
+    yaw += currentSway() * 6.283185307;
+    autoSpin = 0;
+    swayBlend = 0;
     velocityX = 0;
     velocityY = 0;
     returnHome = null;
     control.classList.add("is-dragging");
-    control.setPointerCapture(event.pointerId);
-    lastGesture = performance.now();
+    const { cos, sin } = getControlRotation();
+    const diameter = Math.max(180, control.clientWidth || 300);
+    const now = performance.now();
+    drag = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      t: now,
+      cos,
+      sin,
+      diameter,
+      moved: 0,
+      samples: [],
+    };
+    try {
+      control.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable for this pointer.
+    }
+    lastGesture = now;
     schedule();
   });
   control.addEventListener("pointermove", (event) => {
     if (!drag || event.pointerId !== drag.id) return;
+    if (event.pointerType === "mouse" && (event.buttons & 1) === 0) {
+      release(event, false);
+      return;
+    }
     const now = performance.now();
-    const dx = event.clientX - drag.x,
-      dy = event.clientY - drag.y;
-    const dt = Math.max(10, now - drag.t);
-    const factor = Math.PI / Math.max(260, control.getBoundingClientRect().width);
-    yaw -= dx * factor;
-    pitch = clamp(pitch - dy * factor, -1.47, 1.47);
-    velocityX = clamp(((-dx * factor) / dt) * 16, -0.045, 0.045);
-    velocityY = clamp(((-dy * factor) / dt) * 16, -0.045, 0.045);
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, t: now };
+    const rawDx = event.clientX - drag.x,
+      rawDy = event.clientY - drag.y;
+    if (rawDx === 0 && rawDy === 0) return;
+    drag.moved += Math.hypot(rawDx, rawDy);
+    const dx = rawDx * drag.cos + rawDy * drag.sin,
+      dy = -rawDx * drag.sin + rawDy * drag.cos;
+    const factor = 2.2 / drag.diameter;
+    const yawFactor = factor / Math.max(0.35, Math.cos(pitch));
+    const deltaYaw = -dx * yawFactor;
+    const deltaPitch = -dy * factor;
+    yaw += deltaYaw;
+    pitch = clamp(pitch + deltaPitch, -1.47, 1.47);
+    drag.samples.push({ t0: drag.t, t1: now, dyaw: deltaYaw, dpitch: deltaPitch });
+    const cutoff = now - 90;
+    while (drag.samples.length > 1 && drag.samples[0].t1 < cutoff) drag.samples.shift();
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    drag.t = now;
     lastGesture = now;
     schedule();
   });
-  function release(event) {
-    if (!drag || event.pointerId !== drag.id) return;
-    if (event.type === "pointercancel") {
+  function release(event, cancelVelocity = false) {
+    if (!drag || (event && event.pointerId !== undefined && event.pointerId !== drag.id)) return;
+    const now = performance.now();
+    if (cancelVelocity) {
       velocityX = 0;
       velocityY = 0;
+    } else {
+      const cutoff = now - 90;
+      while (drag.samples.length > 0 && drag.samples[0].t1 < cutoff) drag.samples.shift();
+      const last = drag.samples[drag.samples.length - 1];
+      if (!last || now - last.t1 > 100) {
+        velocityX = 0;
+        velocityY = 0;
+      } else {
+        let sumYaw = 0,
+          sumPitch = 0;
+        for (const sample of drag.samples) {
+          sumYaw += sample.dyaw;
+          sumPitch += sample.dpitch;
+        }
+        const span = Math.max(16, now - drag.samples[0].t0);
+        velocityX = clamp((sumYaw / span) * 16, -0.14, 0.14);
+        velocityY = clamp((sumPitch / span) * 16, -0.14, 0.14);
+      }
     }
+    lastDragMoved = drag.moved;
+    const pointerId = drag.id;
     drag = null;
     control.classList.remove("is-dragging");
-    if (control.hasPointerCapture(event.pointerId)) control.releasePointerCapture(event.pointerId);
-    lastGesture = performance.now();
+    if (control.hasPointerCapture(pointerId)) control.releasePointerCapture(pointerId);
+    lastGesture = now;
     schedule();
   }
-  control.addEventListener("pointerup", release);
-  control.addEventListener("pointercancel", release);
+  control.addEventListener("pointerup", (event) => release(event, false));
+  control.addEventListener("pointercancel", (event) => release(event, true));
+  control.addEventListener("lostpointercapture", (event) => release(event, false));
+  window.addEventListener("pointerup", (event) => release(event, false));
+  window.addEventListener("blur", () => release(null, true));
   control.addEventListener("keydown", (event) => {
     const step = event.shiftKey ? 0.35 : 0.13;
     if (event.key === "ArrowLeft") yaw -= step;
     else if (event.key === "ArrowRight") yaw += step;
-    else if (event.key === "ArrowUp") pitch = clamp(pitch + step, -1.47, 1.47);
-    else if (event.key === "ArrowDown") pitch = clamp(pitch - step, -1.47, 1.47);
+    else if (event.key === "ArrowUp") pitch = clamp(pitch - step, -1.47, 1.47);
+    else if (event.key === "ArrowDown") pitch = clamp(pitch + step, -1.47, 1.47);
     else if (event.key.toLowerCase() === "r") {
       event.preventDefault();
       resetOrientation();
@@ -1174,14 +1243,15 @@ void main(){
     lastGesture = performance.now();
     schedule();
   });
-  control.addEventListener("dblclick", resetOrientation);
+  control.addEventListener("dblclick", () => {
+    if (lastDragMoved < 6) resetOrientation();
+  });
   reset.addEventListener("click", resetOrientation);
 
   function resize() {
-    const rect = canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.8);
-    const w = Math.max(1, Math.round(rect.width * dpr)),
-      h = Math.max(1, Math.round(rect.height * dpr));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round((canvas.clientWidth || 1) * dpr)),
+      h = Math.max(1, Math.round((canvas.clientHeight || 1) * dpr));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -1210,10 +1280,10 @@ void main(){
         autoSpin = 0;
       }
     } else if (!drag && !natural) {
-      if (Math.abs(velocityX) + Math.abs(velocityY) > 0.00008) {
+      if (Math.abs(velocityX) + Math.abs(velocityY) > 0.00005) {
         yaw += velocityX * (dt / 16);
         pitch = clamp(pitch + velocityY * (dt / 16), -1.47, 1.47);
-        const friction = Math.pow(0.92, dt / 16);
+        const friction = Math.pow(0.948, dt / 16);
         velocityX *= friction;
         velocityY *= friction;
       } else {
@@ -1224,8 +1294,9 @@ void main(){
       // ±4° of longitude keeps the author location visible at all times.
       if (!hovered && t - lastGesture > 1200) autoSpin += dt / 390000;
     }
-    const homeSway =
-      !drag && !returnHome && !hovered && !natural ? Math.sin(autoSpin * 6.283185307) * 0.011 : 0;
+    const swayTarget = !drag && !returnHome && !hovered && !natural ? 1 : 0;
+    swayBlend += (swayTarget - swayBlend) * (1 - Math.exp(-dt / 180));
+    const homeSway = currentSway();
     gl.uniform1f(spinUniform, HOME_SPIN + yaw / 6.283185307 + homeSway);
     gl.uniform1f(pitchUniform, pitch);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -1280,7 +1351,10 @@ void main(){
     { rootMargin: "80px" }
   );
   watch.observe(canvas);
-  document.addEventListener("visibilitychange", schedule);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) release(null, true);
+    schedule();
+  });
   window.addEventListener("resize", schedule, { passive: true });
   canvas.addEventListener("webglcontextlost", (e) => {
     e.preventDefault();
